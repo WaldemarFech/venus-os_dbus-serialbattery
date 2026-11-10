@@ -113,6 +113,17 @@ def main():
         """
         logger.info("Exit signal received, exiting gracefully...")
 
+        # persist the calculated SoC, that is only kept in RAM between the writes
+        try:
+            helpers = list(helper.values())  # not yet defined, if the exit happens during the start
+        except NameError:
+            helpers = []
+        for h in helpers:
+            try:
+                h.save_current_battery_state(force=True)
+            except Exception:
+                logger.exception("Could not persist the battery state on exit")
+
         port = get_port()
 
         # Stop the main loop, if set

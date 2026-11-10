@@ -14,7 +14,7 @@ import serial
 
 
 # CONSTANTS
-DRIVER_VERSION: str = "2.0.20250729dev"
+DRIVER_VERSION: str = "2.0.20250729"
 """
 current version of the driver
 """
@@ -243,6 +243,8 @@ if SOC_RESET_AFTER_DAYS and SOC_RESET_CELL_VOLTAGE < MAX_CELL_VOLTAGE:
 
 # --------- SoC Calculation ---------
 SOC_CALCULATION: bool = get_bool_from_config("DEFAULT", "SOC_CALCULATION")
+SOC_CALC_PERSIST_INTERVAL: int = get_int_from_config("DEFAULT", "SOC_CALC_PERSIST_INTERVAL")
+HISTORY_PERSIST_INTERVAL: int = get_int_from_config("DEFAULT", "HISTORY_PERSIST_INTERVAL")
 
 # --------- Current correction --------
 CURRENT_REPORTED_BY_BMS: list = get_list_from_config("DEFAULT", "CURRENT_REPORTED_BY_BMS", float)

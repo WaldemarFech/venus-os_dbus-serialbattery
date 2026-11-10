@@ -4,7 +4,7 @@ import os
 import platform
 import dbus
 import traceback
-from time import sleep, time
+from time import monotonic, sleep, time
 from utils import get_venus_os_version, get_venus_os_device_type, logger, publish_config_variables
 import utils
 from xml.etree import ElementTree
@@ -65,12 +65,17 @@ class DbusHelper:
             "soc_reset_last_reached": self.battery.soc_reset_last_reached,
             "history_values": "",
         }
+        self.soc_calc_persisted_time: float = 0
+        self.history_persisted_time: float = 0
+        """
+        Time (monotonic) when `soc_calc` was last written to the persistent settings.
+        """
         self.history_calculated_last_time: int = 0
         """
         Last time the history values were calculated.
         """
         self.telemetry_upload_error_count: int = 0
-        self.telemetry_upload_interval: int = 60 * 60 * 3  # 3 hours
+        self.telemetry_upload_interval: int = 60 * 60 * 24  # 1 day
         self.telemetry_upload_last: int = 0
         self.telemetry_upload_running: bool = False
 
@@ -1432,14 +1437,47 @@ class DbusHelper:
         logger.debug(f'CustomName changed to "{value}" for {self.path_battery}: {result}')
         return value if result else None
 
+    def soc_calc_persist_due(self, force: bool = False) -> bool:
+        """
+        Check if the calculated SoC has to be written to the persistent settings.
+
+        The calculated SoC changes at every cycle. Every write to localsettings makes the
+        settings service rewrite the whole settings.xml (fsync) a few seconds later, which
+        loads weak devices like the Cerbo GX. So the value is kept in RAM and only
+        persisted every `SOC_CALC_PERSIST_INTERVAL` seconds, on a jump of more than 1 %
+        (e.g. reset to 0 % / 100 %), on the first value and on a clean stop.
+
+        :param force: Persist regardless of the interval.
+        :return: True if the value has to be written.
+        """
+        last = self.save_charge_details_last["soc_calc"]
+        if force or utils.SOC_CALC_PERSIST_INTERVAL <= 0 or last == "" or self.battery.soc_calc is None:
+            return True
+        if abs(self.battery.soc_calc - last) > 1:
+            return True
+        return monotonic() - self.soc_calc_persisted_time >= utils.SOC_CALC_PERSIST_INTERVAL
+
+    def history_persist_due(self, force: bool = False) -> bool:
+        """
+        Check if the history values have to be written to the persistent settings.
+        See `soc_calc_persist_due`.
+
+        :param force: Persist regardless of the interval.
+        :return: True if the values have to be written.
+        """
+        if force or utils.HISTORY_PERSIST_INTERVAL <= 0 or self.save_charge_details_last["history_values"] == "":
+            return True
+        return monotonic() - self.history_persisted_time >= utils.HISTORY_PERSIST_INTERVAL
+
     # save current battery states to dbus
-    def save_current_battery_state(self) -> bool:
+    def save_current_battery_state(self, force: bool = False) -> bool:
         """
         Save the current battery state to dbus.
 
         This function saves the current battery state to dbus. It checks if the values have changed and
         only saves the values that have changed.
 
+        :param force: Write `soc_calc` and the history values regardless of the intervals (used on driver stop).
         :return: True if the values have been saved, otherwise False.
         """
         result = True
@@ -1469,7 +1507,7 @@ class DbusHelper:
             )
             self.save_charge_details_last["max_voltage_start_time"] = self.battery.max_voltage_start_time
 
-        if self.battery.soc_calc != self.save_charge_details_last["soc_calc"]:
+        if self.battery.soc_calc != self.save_charge_details_last["soc_calc"] and self.soc_calc_persist_due(force):
             result = result and self.set_settings(
                 get_bus(),
                 "com.victronenergy.settings",
@@ -1479,6 +1517,7 @@ class DbusHelper:
             )
             logger.debug(f"soc_calc written to dbus: {self.battery.soc_calc}")
             self.save_charge_details_last["soc_calc"] = self.battery.soc_calc
+            self.soc_calc_persisted_time = monotonic()
 
         if self.battery.soc_reset_last_reached != self.save_charge_details_last["soc_reset_last_reached"]:
             result = result and self.set_settings(
@@ -1507,7 +1546,7 @@ class DbusHelper:
             history_values_dict.pop(key)
 
         history_values = json.dumps(history_values_dict)
-        if history_values != self.save_charge_details_last["history_values"]:
+        if history_values != self.save_charge_details_last["history_values"] and self.history_persist_due(force):
             result = result and self.set_settings(
                 get_bus(),
                 "com.victronenergy.settings",
@@ -1519,6 +1558,7 @@ class DbusHelper:
                 f"Saved HistoryValues. Before {self.save_charge_details_last['history_values']}, after {history_values}",
             )
             self.save_charge_details_last["history_values"] = history_values
+            self.history_persisted_time = monotonic()
 
         return result
 
