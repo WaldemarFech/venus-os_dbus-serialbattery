@@ -5,6 +5,7 @@ from utils import logger, safe_number_format
 import utils
 import logging
 import math
+import json
 from datetime import datetime
 from time import time
 from abc import ABC, abstractmethod
@@ -309,6 +310,9 @@ class Battery(ABC):
         self.soc_calc_capacity_remain_last_time: float = None
         self.soc_calc_reset_start_time: int = None
         self.soc_calc: float = None  # save soc_calc to preserve on restart
+        self.soc_top_cell_state: str = "armed"  # persisted charge-cycle latch: armed / upper / full
+        self.soc_top_cell_persist_pending: bool = False
+        self.soc_top_cell_voltages: tuple = None  # complete current-packet cohort; consumed once
         self.soc: float = None
         self.charge_fet: bool = None
         self.discharge_fet: bool = None
@@ -580,11 +584,21 @@ class Battery(ABC):
         :return: The calculated state of charge
         """
         current_time = time()
+        initializing = self.soc_calc_capacity_remain is None
 
         SOC_RESET_TIME = 60
 
         # prevent errors, it the values were reset due to connection loss
         if self.current_calc is None:
+            return None
+
+        if utils.SOC_TOP_CELL_CALIBRATION and (
+            self.capacity is None
+            or not math.isfinite(self.capacity)
+            or self.capacity <= 0
+            or (self.soc_calc_capacity_remain is None and self.soc_calc is None and self.soc is None)
+        ):
+            self.soc_top_cell_voltages = None
             return None
 
         if self.soc_calc_capacity_remain is not None:
@@ -600,7 +614,8 @@ class Battery(ABC):
             # execute checks only if one cell reaches min voltage
             # use lowest cell voltage, since in this case the battery is empty
             # else a unbalanced battery won't reach 0% and the BMS will shut down
-            if self.get_min_cell_voltage() <= utils.MIN_CELL_VOLTAGE:
+            min_cell_voltage = self.get_min_cell_voltage()
+            if min_cell_voltage is not None and min_cell_voltage <= utils.MIN_CELL_VOLTAGE:
                 # check if battery is still being discharged
                 if self.current_calc < 0 and self.soc_calc_reset_start_time:
                     # set soc to 0%, if SOC_RESET_TIME is reached and soc_calc is not rounded 0%
@@ -631,7 +646,92 @@ class Battery(ABC):
             self.soc_calc_capacity_remain_last_time = current_time
 
         # calculate the SOC based on remaining capacity
+        if utils.SOC_TOP_CELL_CALIBRATION:
+            self.soc_calculate_top_cell_anchor(current_time, initializing)
         return round(max(min((self.soc_calc_capacity_remain / self.capacity) * 100, 100), 0), 3)
+
+    def restore_soc_top_cell_state(self, value: str) -> None:
+        """Validate the joint SoC/latch checkpoint against the legacy scalar.
+
+        A partial settings write must never restore an old full latch over a new
+        discharged counter. Inconsistency keeps the lower counter and rearms.
+        """
+        self.soc_top_cell_state = "armed"
+        if self.soc_calc is None:
+            return
+        if not math.isfinite(self.soc_calc) or not 0 <= self.soc_calc <= 100:
+            self.soc_calc = None
+            return
+        try:
+            checkpoint = json.loads(value)
+            state, soc = checkpoint["state"], checkpoint["soc"]
+            if checkpoint["version"] != 1 or state not in ("armed", "upper", "full"):
+                return
+            if isinstance(soc, bool) or not isinstance(soc, (int, float)) or not math.isfinite(soc) or not 0 <= soc <= 100:
+                return
+            if abs(self.soc_calc - soc) > 0.000001:
+                self.soc_calc = min(self.soc_calc, soc)
+                self.soc_top_cell_persist_pending = True
+            else:
+                self.soc_top_cell_state = state
+        except (TypeError, ValueError, KeyError):
+            return
+
+    def soc_calculate_top_cell_anchor(self, current_time: float, initializing: bool = False) -> None:
+        """Apply one-shot 99/100 anchors from a complete fresh cell packet only.
+
+        The charge-cycle latch survives restart. A low-voltage discharge of at
+        least one percentage point rearms it; tiny pulses cannot repeat an anchor.
+        This only changes the driver's counter, never hardware SoC or charge limits.
+        """
+        voltages = self.soc_top_cell_voltages
+        self.soc_top_cell_voltages = None
+        valid = (
+            self.cell_count is not None
+            and self.cell_count > 0
+            and len(self.cells) == self.cell_count
+            and voltages is not None
+            and len(voltages) == self.cell_count
+            and all(isinstance(value, (int, float)) and math.isfinite(value) and value > 0 for value in voltages)
+        )
+        full = False
+        if valid:
+            highest = max(voltages)
+            spread = round(highest - min(voltages), 6)
+            full = self.current_calc >= 0 and highest >= utils.SOC_TOP_CELL_VOLTAGE and spread < utils.SWITCH_TO_FLOAT_CELL_VOLTAGE_DIFF
+            if (
+                self.current_calc < 0
+                and highest < utils.SOC_TOP_CELL_VOLTAGE - utils.SWITCH_TO_FLOAT_CELL_VOLTAGE_DIFF
+                and self.soc_calc_capacity_remain <= self.capacity * (0.99 if self.soc_top_cell_state == "full" else 0.98)
+            ):
+                if self.soc_top_cell_state != "armed":
+                    self.soc_top_cell_state = "armed"
+                    self.soc_top_cell_persist_pending = True
+            elif self.current_calc >= 0 and highest >= utils.SOC_TOP_CELL_VOLTAGE:
+                if (full and self.soc_top_cell_state != "full") or self.soc_top_cell_state == "armed":
+                    target = 100 if full else 99
+                    self.soc_calc_capacity_remain = self.capacity * target / 100
+                    self.soc_calc_reset_start_time = None
+                    self.soc_top_cell_state = "full" if full else "upper"
+                    self.soc_top_cell_persist_pending = True
+                    if full and "timestamp_last_full_charge" not in self.history.exclude_values_to_calculate:
+                        self.history.timestamp_last_full_charge = int(current_time)
+                    logger.info(f"SOC set to {target}% from fresh top-cell readings")
+
+        # A prior full latch is not fresh proof for a new published 100%. Include
+        # D-Bus's two-decimal rounding and the first publication after restart.
+        would_publish_full = round(round(self.soc_calc_capacity_remain / self.capacity * 100, 3), 2) >= 100
+        was_published_full = self.soc_calc is not None and round(self.soc_calc, 2) >= 100
+        if would_publish_full and (initializing or not was_published_full):
+            if not full:
+                self.soc_calc_capacity_remain = self.capacity * 0.99
+                self.soc_top_cell_state = "upper"
+            self.soc_top_cell_persist_pending = True
+
+        # Saturate the counter as well as the published value: excess charge must
+        # not create hidden Ah that delay the first real discharge from 99%.
+        if self.soc_top_cell_state != "full":
+            self.soc_calc_capacity_remain = min(self.soc_calc_capacity_remain, self.capacity * 0.99)
 
     def soc_reset_voltage_management(self) -> None:
         """
@@ -877,17 +977,16 @@ class Battery(ABC):
                         self.initial_control_voltage = self.control_voltage
                         charge_mode = "Float Transition"
 
-                        # Assume battery SOC ist 100% at this stage
-                        self.trigger_soc_reset()
-
-                        # Set timestamp of full charge for history
-                        if "timestamp_last_full_charge" not in self.history.exclude_values_to_calculate:
-                            self.history.timestamp_last_full_charge = int(time())
-
-                        if utils.SOC_CALCULATION:
-                            logger.info("SOC set to 100%")
-                            self.soc_calc_capacity_remain = self.capacity
-                            self.soc_calc_reset_start_time = None
+                        if not utils.SOC_TOP_CELL_CALIBRATION:
+                            # Legacy float-based full detection; opt-in cell mode
+                            # grants full only in soc_calculate_top_cell_anchor().
+                            self.trigger_soc_reset()
+                            if "timestamp_last_full_charge" not in self.history.exclude_values_to_calculate:
+                                self.history.timestamp_last_full_charge = int(time())
+                            if utils.SOC_CALCULATION:
+                                logger.info("SOC set to 100%")
+                                self.soc_calc_capacity_remain = self.capacity
+                                self.soc_calc_reset_start_time = None
 
                     elif self.charge_mode.startswith("Float Transition"):
                         elapsed_time = current_time - self.transition_start_time

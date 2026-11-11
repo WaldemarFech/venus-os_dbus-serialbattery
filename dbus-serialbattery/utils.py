@@ -14,7 +14,7 @@ import serial
 
 
 # CONSTANTS
-DRIVER_VERSION: str = "2.0.20250729"
+DRIVER_VERSION: str = "2.0.20250729-fech.soc99.1"
 """
 current version of the driver
 """
@@ -243,6 +243,12 @@ if SOC_RESET_AFTER_DAYS and SOC_RESET_CELL_VOLTAGE < MAX_CELL_VOLTAGE:
 
 # --------- SoC Calculation ---------
 SOC_CALCULATION: bool = get_bool_from_config("DEFAULT", "SOC_CALCULATION")
+SOC_TOP_CELL_CALIBRATION: bool = get_bool_from_config("DEFAULT", "SOC_TOP_CELL_CALIBRATION")
+SOC_TOP_CELL_VOLTAGE: float = get_float_from_config("DEFAULT", "SOC_TOP_CELL_VOLTAGE", 3.500)
+check_config_issue(
+    SOC_TOP_CELL_CALIBRATION and (not SOC_CALCULATION or not MIN_CELL_VOLTAGE < SOC_TOP_CELL_VOLTAGE <= MAX_CELL_VOLTAGE),
+    "SOC_TOP_CELL_CALIBRATION requires SOC_CALCULATION and MIN_CELL_VOLTAGE < SOC_TOP_CELL_VOLTAGE <= MAX_CELL_VOLTAGE.",
+)
 SOC_CALC_PERSIST_INTERVAL: int = get_int_from_config("DEFAULT", "SOC_CALC_PERSIST_INTERVAL")
 HISTORY_PERSIST_INTERVAL: int = get_int_from_config("DEFAULT", "HISTORY_PERSIST_INTERVAL")
 

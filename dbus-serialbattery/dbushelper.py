@@ -62,6 +62,7 @@ class DbusHelper:
             "allow_max_voltage": self.battery.allow_max_voltage,
             "max_voltage_start_time": self.battery.max_voltage_start_time,
             "soc_calc": (self.battery.soc_calc if self.battery.soc_calc is not None else ""),
+            "soc_top_cell_state": self.battery.soc_top_cell_state,
             "soc_reset_last_reached": self.battery.soc_reset_last_reached,
             "history_values": "",
         }
@@ -282,6 +283,9 @@ class DbusHelper:
                             else:
                                 logger.debug("Soc_calc not found in dbus")
 
+                            if utils.SOC_TOP_CELL_CALIBRATION:
+                                self.battery.restore_soc_top_cell_state(value.get("SocTopCellState"))
+
                         # check if the battery has SocResetLastReached set
                         if "SocResetLastReached" in value and value["SocResetLastReached"] != "":
                             try:
@@ -324,6 +328,7 @@ class DbusHelper:
                                 "LastSeen",
                                 "MaxVoltageStartTime",
                                 "SocCalc",
+                                "SocTopCellState",
                                 "SocResetLastReached",
                                 "HistoryValues",
                                 "UniqueIdentifier",
@@ -417,6 +422,10 @@ class DbusHelper:
                 0,
             ],
         }
+
+        if utils.SOC_TOP_CELL_CALIBRATION:
+            checkpoint = json.dumps({"version": 1, "state": self.battery.soc_top_cell_state, "soc": self.battery.soc_calc})
+            settings["SocTopCellState"] = [self.path_battery + "/SocTopCellState", checkpoint, 0, 0]
 
         # update last seen
         if found_bms:
@@ -783,6 +792,7 @@ class DbusHelper:
 
         try:
             # Call the battery's refresh_data function
+            self.battery.soc_top_cell_voltages = None
             result = self.battery.refresh_data()
 
             # Check if external sensor is still connected
@@ -1204,7 +1214,7 @@ class DbusHelper:
             self.history_calculated_last_time = int(time())
 
         # save settings every 15 seconds to dbus
-        if int(time()) % 15:
+        if self.battery.soc_top_cell_persist_pending or int(time()) % 15:
             self.save_current_battery_state()
 
         if self.battery.soc is not None:
@@ -1451,7 +1461,7 @@ class DbusHelper:
         :return: True if the value has to be written.
         """
         last = self.save_charge_details_last["soc_calc"]
-        if force or utils.SOC_CALC_PERSIST_INTERVAL <= 0 or last == "" or self.battery.soc_calc is None:
+        if force or self.battery.soc_top_cell_persist_pending or utils.SOC_CALC_PERSIST_INTERVAL <= 0 or last == "" or self.battery.soc_calc is None:
             return True
         if abs(self.battery.soc_calc - last) > 1:
             return True
@@ -1481,6 +1491,8 @@ class DbusHelper:
         :return: True if the values have been saved, otherwise False.
         """
         result = True
+        top_cell_event = self.battery.soc_top_cell_persist_pending
+        soc_saved = False
 
         if self.battery.allow_max_voltage != self.save_charge_details_last["allow_max_voltage"]:
             result = result + self.set_settings(
@@ -1507,8 +1519,8 @@ class DbusHelper:
             )
             self.save_charge_details_last["max_voltage_start_time"] = self.battery.max_voltage_start_time
 
-        if self.battery.soc_calc != self.save_charge_details_last["soc_calc"] and self.soc_calc_persist_due(force):
-            result = result and self.set_settings(
+        if (self.battery.soc_calc != self.save_charge_details_last["soc_calc"] or top_cell_event) and self.soc_calc_persist_due(force):
+            soc_saved = self.set_settings(
                 get_bus(),
                 "com.victronenergy.settings",
                 self.path_battery,
@@ -1516,8 +1528,12 @@ class DbusHelper:
                 self.battery.soc_calc,
             )
             logger.debug(f"soc_calc written to dbus: {self.battery.soc_calc}")
-            self.save_charge_details_last["soc_calc"] = self.battery.soc_calc
-            self.soc_calc_persisted_time = monotonic()
+            result = result and soc_saved
+            if soc_saved:
+                self.save_charge_details_last["soc_calc"] = self.battery.soc_calc
+                self.soc_calc_persisted_time = monotonic()
+                if utils.SOC_TOP_CELL_CALIBRATION:
+                    self.battery.soc_top_cell_persist_pending = True
 
         if self.battery.soc_reset_last_reached != self.save_charge_details_last["soc_reset_last_reached"]:
             result = result and self.set_settings(
@@ -1546,8 +1562,10 @@ class DbusHelper:
             history_values_dict.pop(key)
 
         history_values = json.dumps(history_values_dict)
-        if history_values != self.save_charge_details_last["history_values"] and self.history_persist_due(force):
-            result = result and self.set_settings(
+        if history_values != self.save_charge_details_last["history_values"] and self.history_persist_due(
+            force or (top_cell_event and self.battery.soc_top_cell_state == "full")
+        ):
+            history_saved = self.set_settings(
                 get_bus(),
                 "com.victronenergy.settings",
                 self.path_battery,
@@ -1557,8 +1575,20 @@ class DbusHelper:
             logger.debug(
                 f"Saved HistoryValues. Before {self.save_charge_details_last['history_values']}, after {history_values}",
             )
-            self.save_charge_details_last["history_values"] = history_values
-            self.history_persisted_time = monotonic()
+            result = result and history_saved
+            if history_saved:
+                self.save_charge_details_last["history_values"] = history_values
+                self.history_persisted_time = monotonic()
+
+        # Write the latch after SoC/history so a partial write cannot restore an
+        # unearned full state. A failed event remains pending for the next poll.
+        if utils.SOC_TOP_CELL_CALIBRATION and (top_cell_event or soc_saved) and result:
+            checkpoint = json.dumps({"version": 1, "state": self.battery.soc_top_cell_state, "soc": self.battery.soc_calc})
+            state_saved = self.set_settings(get_bus(), "com.victronenergy.settings", self.path_battery, "SocTopCellState", checkpoint)
+            result = result and state_saved
+            self.battery.soc_top_cell_persist_pending = not state_saved
+            if state_saved:
+                self.save_charge_details_last["soc_top_cell_state"] = self.battery.soc_top_cell_state
 
         return result
 

@@ -88,6 +88,7 @@ class Jkbms(Battery):
         return bytes[start + 1 : start + length + 1]
 
     def read_status_data(self):
+        self.soc_top_cell_voltages = None
         status_data = self.read_serial_data_jkbms(self.command_status)
         # check if connection success
         if status_data is False:
@@ -106,13 +107,16 @@ class Jkbms(Battery):
         if cellbyte_count == 3 * self.cell_count and self.cell_count == len(self.cells):
             offset = 1
             celldata = self.get_data(status_data, b"\x79", offset, 1 + cellbyte_count)
+            fresh_cell_voltages = []
 
             for c in range(self.cell_count):
                 cell_voltage = unpack_from(">xH", celldata, c * 3 + 1)[0] / 1000
+                fresh_cell_voltages.append(cell_voltage)
 
                 # check if the cell voltage is valid
                 if cell_voltage > 0:
                     self.cells[c].voltage = cell_voltage
+            self.soc_top_cell_voltages = tuple(fresh_cell_voltages)
 
         # MOSFET temperature
         offset = cellbyte_count + 3

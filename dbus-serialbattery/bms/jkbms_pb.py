@@ -173,6 +173,7 @@ class Jkbms_pb(Battery):
         return self.read_status_data()
 
     def read_status_data(self):
+        self.soc_top_cell_voltages = None
         status_data = self.read_serial_data_jkbms_pb(self.command_status, 299)
         # check if connection success
         if status_data is False:
@@ -183,9 +184,13 @@ class Jkbms_pb(Battery):
         #        logger.error(be)
 
         # cell voltages
+        fresh_cell_voltages = []
         for c in range(self.cell_count):
-            if (unpack_from("<H", status_data, c * 2 + 6)[0] / 1000) != 0:
-                self.cells[c].voltage = unpack_from("<H", status_data, c * 2 + 6)[0] / 1000
+            cell_voltage = unpack_from("<H", status_data, c * 2 + 6)[0] / 1000
+            fresh_cell_voltages.append(cell_voltage)
+            if cell_voltage != 0:
+                self.cells[c].voltage = cell_voltage
+        self.soc_top_cell_voltages = tuple(fresh_cell_voltages)
 
         # MOSFET temperature
         temperature_mos = unpack_from("<h", status_data, 144)[0] / 10
