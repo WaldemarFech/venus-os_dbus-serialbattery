@@ -84,9 +84,13 @@ def test_first_cell_at_target_anchors_99_and_keeps_raw_soc():
         ([3.3] * 16, 60),
     ],
 )
-def test_full_requires_top_target_and_strict_cell_spread(voltages, want):
+def test_full_requires_top_target_and_strict_cell_spread(monkeypatch, voltages, want):
     result = pack()
-    assert sample(result, voltages) == want
+    # 100 % needs the tail sustained for 60 s, so sample every 30 s.
+    for offset in (0, 30, 60):
+        monkeypatch.setattr(battery_module, "time", lambda offset=offset: 1000.0 + offset)
+        sample(result, voltages)
+    assert result.soc_calc == want
     assert (result.history.timestamp_last_full_charge is not None) == (want == 100)
 
 
@@ -123,7 +127,7 @@ def test_coulomb_count_cannot_grant_full_without_cell_confirmation():
     assert sample(result, [3.3] * 16) == 99
 
 
-@pytest.mark.parametrize("first,want", [([3.5] + [3.4] * 15, 98), ([3.5] * 16, 99)])
+@pytest.mark.parametrize("first,want", [([3.5] + [3.4] * 15, 98), ([3.5] * 16, 98)])
 def test_discharge_is_integrated_without_repeated_anchor(monkeypatch, first, want):
     result = pack()
     sample(result, first)
@@ -137,19 +141,22 @@ def test_discharge_below_top_rearms_next_charge_cycle(monkeypatch):
     result = pack()
     sample(result, [3.5] * 16)
     monkeypatch.setattr(battery_module, "time", lambda: 4600.0)
-    assert sample(result, [3.3] * 16, -10) == 90
+    # Anchored at 99 % (not an instant 100 %): 10 Ah discharge leaves 89 %,
+    # which is below 95 % with the top cell under 3.40 V and rearms the latch.
+    assert sample(result, [3.3] * 16, -10) == 89
     assert sample(result, [3.5] + [3.4] * 15, 1) == 99
 
 
 def test_99_to_balanced_100_updates_full_history_once(monkeypatch):
     result = pack()
     assert sample(result, [3.5] + [3.4] * 15) == 99
-    monkeypatch.setattr(battery_module, "time", lambda: 1005.0)
+    for now in (1000.0, 1030.0, 1060.0):
+        monkeypatch.setattr(battery_module, "time", lambda now=now: now)
+        assert sample(result, [3.5] * 16) == (100 if now == 1060.0 else 99)
+    assert result.history.timestamp_last_full_charge == 1060
+    monkeypatch.setattr(battery_module, "time", lambda: 1070.0)
     assert sample(result, [3.5] * 16) == 100
-    assert result.history.timestamp_last_full_charge == 1005
-    monkeypatch.setattr(battery_module, "time", lambda: 1010.0)
-    assert sample(result, [3.5] * 16) == 100
-    assert result.history.timestamp_last_full_charge == 1005
+    assert result.history.timestamp_last_full_charge == 1060
 
 
 def test_restart_keeps_99_latch_and_continues_coulomb_count():
@@ -219,11 +226,13 @@ def helper_for(result):
     return helper
 
 
-def test_99_to_100_persists_soc_latch_and_history_promptly_once():
+def test_99_to_100_persists_soc_latch_and_history_promptly_once(monkeypatch):
     result = pack()
     sample(result, [3.5] + [3.4] * 15)
     helper = helper_for(result)
-    sample(result, [3.5] * 16)
+    for now in (1000.0, 1030.0, 1060.0):
+        monkeypatch.setattr(battery_module, "time", lambda now=now: now)
+        assert sample(result, [3.5] * 16) == (100 if now == 1060.0 else 99)
     assert helper.save_current_battery_state()
     assert ("SocCalc", 100) in helper.writes
     receipts = [json.loads(value) for name, value in helper.writes if name == "SocTopCellState"]
@@ -251,16 +260,21 @@ def test_manual_reset_callback_keeps_existing_unsupported_semantics():
 
 def test_tiny_discharge_from_full_keeps_coulomb_resolution(monkeypatch):
     result = pack()
-    sample(result, [3.5] * 16)
-    monkeypatch.setattr(battery_module, "time", lambda: 4600.0)
+    for now in (1000.0, 1030.0, 1060.0):
+        monkeypatch.setattr(battery_module, "time", lambda now=now: now)
+        sample(result, [3.5] * 16)
+    # One hour after the sustained 100 % confirmation.
+    monkeypatch.setattr(battery_module, "time", lambda: 4660.0)
     assert sample(result, [3.3] * 16, -0.1) == 99.9
 
 
-def test_failed_history_write_is_retried_before_full_latch_is_saved():
+def test_failed_history_write_is_retried_before_full_latch_is_saved(monkeypatch):
     result = pack()
     sample(result, [3.5] + [3.4] * 15)
     helper = helper_for(result)
-    sample(result, [3.5] * 16)
+    for now in (1000.0, 1030.0, 1060.0):
+        monkeypatch.setattr(battery_module, "time", lambda now=now: now)
+        sample(result, [3.5] * 16)
     real_write = helper.set_settings
     attempts = []
 
@@ -334,7 +348,7 @@ def jk_frame(voltages):
     return bytes(data)
 
 
-@pytest.mark.parametrize("last_voltage,want", [(3500, 100), (0, 60)])
+@pytest.mark.parametrize("last_voltage,want", [(3500, 99), (0, 60)])
 def test_real_jk_parser_rejects_invalid_fresh_value_despite_retained_cell(monkeypatch, last_voltage, want):
     driver = importlib.import_module("bms.jkbms").Jkbms("synthetic", 9600, None)
     driver.cell_count = 16
@@ -348,7 +362,7 @@ def test_real_jk_parser_rejects_invalid_fresh_value_despite_retained_cell(monkey
     assert driver.cells[-1].voltage == 3.5
 
 
-@pytest.mark.parametrize("last_voltage,want", [(3500, 100), (0, 60)])
+@pytest.mark.parametrize("last_voltage,want", [(3500, 99), (0, 60)])
 def test_real_jk_pb_parser_rejects_invalid_fresh_value_despite_retained_cell(monkeypatch, last_voltage, want):
     driver = importlib.import_module("bms.jkbms_pb").Jkbms_pb("synthetic", 9600, None)
     driver.cell_count = 16
@@ -369,12 +383,16 @@ def test_real_jk_pb_parser_rejects_invalid_fresh_value_despite_retained_cell(mon
 @pytest.mark.parametrize("charge", [0.1, 0.096])
 def test_natural_or_rounded_full_reentry_needs_fresh_cell_proof(monkeypatch, charge):
     result = pack()
-    sample(result, [3.5] * 16)
-    monkeypatch.setattr(battery_module, "time", lambda: 4600.0)
+    for now in (1000.0, 1030.0, 1060.0):
+        monkeypatch.setattr(battery_module, "time", lambda now=now: now)
+        assert sample(result, [3.5] * 16) == (100 if now == 1060.0 else 99)
+    monkeypatch.setattr(battery_module, "time", lambda: 4660.0)
     assert sample(result, [3.3] * 16, -0.1) == 99.9
-    monkeypatch.setattr(battery_module, "time", lambda: 8200.0)
+    monkeypatch.setattr(battery_module, "time", lambda: 8260.0)
     assert sample(result, [3.3] * 16, charge) == 99
-    assert sample(result, [3.5] * 16, 0) == 100
+    for now in (8260.0, 8290.0, 8320.0):
+        monkeypatch.setattr(battery_module, "time", lambda now=now: now)
+        assert sample(result, [3.5] * 16, 0) == (100 if now == 8320.0 else 99)
 
 
 def test_partial_rearm_write_restarts_conservatively_and_allows_next_anchor():
@@ -427,12 +445,13 @@ def test_small_discharge_after_99_does_not_repeat_anchor_or_flash_writes(monkeyp
     assert helper.writes == initial_writes
 
 
-def test_one_point_discharge_after_99_rearms_next_anchor(monkeypatch):
+def test_one_point_discharge_after_99_keeps_latch(monkeypatch):
     result = pack()
     sample(result, [3.5] + [3.4] * 15)
     monkeypatch.setattr(battery_module, "time", lambda: 4600.0)
     assert sample(result, [3.3] * 16, -1) == 98
-    assert sample(result, [3.5] + [3.4] * 15, 0) == 99
+    # A 1 % dip is not a genuine discharge (needs <= 95 % AND < 3.40 V).
+    assert sample(result, [3.5] + [3.4] * 15, 0) == 98
 
 
 def test_hourly_checkpoint_retries_after_scalar_saved_but_history_failed():
@@ -466,7 +485,9 @@ def test_real_publication_keeps_raw_soc_and_saves_anchor_on_15_second_boundary(m
     result = pack()
     sample(result, [3.5] + [3.4] * 15)
     helper = helper_for(result)
-    sample(result, [3.5] * 16)
+    for now in (1000.0, 1030.0, 1060.0):
+        monkeypatch.setattr(battery_module, "time", lambda now=now: now)
+        sample(result, [3.5] * 16)
     helper.publish_dbus()
     assert helper._dbusservice["/Soc"] == 100
     assert helper._dbusservice["/SocBms"] == 60
