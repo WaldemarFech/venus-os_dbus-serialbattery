@@ -311,6 +311,8 @@ class Battery(ABC):
         self.soc_calc_reset_start_time: int = None
         self.soc_calc: float = None  # save soc_calc to preserve on restart
         self.soc_top_cell_state: str = "armed"  # persisted charge-cycle latch: armed / upper / full
+        self.soc_top_cell_tail_since: float = None  # runtime hold timer for a real 100 % tail (not persisted)
+        self.soc_top_cell_tail_last: float = None  # last packet that confirmed the tail (gap bound)
         self.soc_top_cell_persist_pending: bool = False
         self.soc_top_cell_voltages: tuple = None  # complete current-packet cohort; consumed once
         self.soc: float = None
@@ -680,10 +682,18 @@ class Battery(ABC):
     def soc_calculate_top_cell_anchor(self, current_time: float, initializing: bool = False) -> None:
         """Apply one-shot 99/100 anchors from a complete fresh cell packet only.
 
-        The charge-cycle latch survives restart. A low-voltage discharge of at
-        least one percentage point rearms it; tiny pulses cannot repeat an anchor.
-        This only changes the driver's counter, never hardware SoC or charge limits.
+        99 % only needs the top cell at SOC_TOP_CELL_VOLTAGE while charging. 100 %
+        ("full") needs a real absorption tail: top cell at the anchor, spread below
+        SWITCH_TO_FLOAT_CELL_VOLTAGE_DIFF and a low charge current (<= 0.02 C),
+        sustained for full_hold_s seconds (the hold resets whenever it drops). The
+        charge-cycle latch survives restart and rearms only after a genuine discharge
+        (<= 95 % remaining AND top cell below 3.40 V), so a one-sample dip cannot
+        repeat an anchor. This only changes the driver's counter, never hardware SoC
+        or charge limits.
         """
+        full_hold_s = 60
+        tail_gap_s = 30
+        rearm_cell_voltage = 3.40
         voltages = self.soc_top_cell_voltages
         self.soc_top_cell_voltages = None
         valid = (
@@ -698,25 +708,55 @@ class Battery(ABC):
         if valid:
             highest = max(voltages)
             spread = round(highest - min(voltages), 6)
-            full = self.current_calc >= 0 and highest >= utils.SOC_TOP_CELL_VOLTAGE and spread < utils.SWITCH_TO_FLOAT_CELL_VOLTAGE_DIFF
+            tail = (
+                self.current_calc >= 0
+                and highest >= utils.SOC_TOP_CELL_VOLTAGE
+                and spread < utils.SWITCH_TO_FLOAT_CELL_VOLTAGE_DIFF
+                and self.current_calc <= 0.02 * self.capacity
+            )
+            if tail:
+                if (
+                    self.soc_top_cell_tail_since is None
+                    or self.soc_top_cell_tail_last is None
+                    or current_time < self.soc_top_cell_tail_last
+                    or current_time - self.soc_top_cell_tail_last > tail_gap_s
+                ):
+                    # first confirmation, clock step back or a packet gap: hold restarts
+                    self.soc_top_cell_tail_since = current_time
+                self.soc_top_cell_tail_last = current_time
+            else:
+                self.soc_top_cell_tail_since = None
+                self.soc_top_cell_tail_last = None
+            full = (
+                tail
+                and self.soc_top_cell_tail_since is not None
+                and current_time - self.soc_top_cell_tail_since >= full_hold_s
+            )
             if (
-                self.current_calc < 0
-                and highest < utils.SOC_TOP_CELL_VOLTAGE - utils.SWITCH_TO_FLOAT_CELL_VOLTAGE_DIFF
-                and self.soc_calc_capacity_remain <= self.capacity * (0.99 if self.soc_top_cell_state == "full" else 0.98)
+                self.soc_calc_capacity_remain <= self.capacity * 0.95
+                and highest < rearm_cell_voltage
             ):
+                # only a genuine discharge rearms: no 1-sample dips at 98/99 % / 3.49 V
                 if self.soc_top_cell_state != "armed":
                     self.soc_top_cell_state = "armed"
+                    self.soc_top_cell_tail_since = None
+                    self.soc_top_cell_tail_last = None
                     self.soc_top_cell_persist_pending = True
             elif self.current_calc >= 0 and highest >= utils.SOC_TOP_CELL_VOLTAGE:
-                if (full and self.soc_top_cell_state != "full") or self.soc_top_cell_state == "armed":
-                    target = 100 if full else 99
-                    self.soc_calc_capacity_remain = self.capacity * target / 100
+                if full and self.soc_top_cell_state != "full":
+                    self.soc_calc_capacity_remain = self.capacity
                     self.soc_calc_reset_start_time = None
-                    self.soc_top_cell_state = "full" if full else "upper"
+                    self.soc_top_cell_state = "full"
                     self.soc_top_cell_persist_pending = True
-                    if full and "timestamp_last_full_charge" not in self.history.exclude_values_to_calculate:
+                    if "timestamp_last_full_charge" not in self.history.exclude_values_to_calculate:
                         self.history.timestamp_last_full_charge = int(current_time)
-                    logger.info(f"SOC set to {target}% from fresh top-cell readings")
+                    logger.info("SOC set to 100% from fresh top-cell readings")
+                elif self.soc_top_cell_state == "armed":
+                    self.soc_calc_capacity_remain = self.capacity * 0.99
+                    self.soc_calc_reset_start_time = None
+                    self.soc_top_cell_state = "upper"
+                    self.soc_top_cell_persist_pending = True
+                    logger.info("SOC set to 99% from fresh top-cell readings")
 
         # A prior full latch is not fresh proof for a new published 100%. Include
         # D-Bus's two-decimal rounding and the first publication after restart.
