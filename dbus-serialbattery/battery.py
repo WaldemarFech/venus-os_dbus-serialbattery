@@ -604,8 +604,21 @@ class Battery(ABC):
             return None
 
         if self.soc_calc_capacity_remain is not None:
+            # Clamp dt against hung polls / backward clock steps (default 0.0 s = no upper cap).
+            raw_dt = current_time - self.soc_calc_capacity_remain_last_time
+            max_dt = max(0.0, float(utils.SOC_CALC_MAX_DT_S))
+            clamped_dt = max(0.0, raw_dt)
+            dt = min(clamped_dt, max_dt) if max_dt > 0 and math.isfinite(max_dt) else clamped_dt
+            # Optional deadband & charge efficiency (defaults 0.0 A / 1.0 = neutral).
+            deadband = utils.SOC_CALC_CURRENT_DEADBAND_A if math.isfinite(utils.SOC_CALC_CURRENT_DEADBAND_A) and utils.SOC_CALC_CURRENT_DEADBAND_A > 0 else 0.0
+            i_eff = 0.0 if abs(self.current_calc) < deadband else self.current_calc
+            if i_eff > 0.0:
+                eff = utils.SOC_CALC_CHARGE_EFFICIENCY if math.isfinite(utils.SOC_CALC_CHARGE_EFFICIENCY) and 0.5 <= utils.SOC_CALC_CHARGE_EFFICIENCY <= 1.0 else 1.0
+                delta_ah = i_eff * eff * dt / 3600
+            else:
+                delta_ah = i_eff * dt / 3600
             # calculate remaining capacity based on current
-            self.soc_calc_capacity_remain = self.soc_calc_capacity_remain + self.current_calc * (current_time - self.soc_calc_capacity_remain_last_time) / 3600
+            self.soc_calc_capacity_remain = self.soc_calc_capacity_remain + delta_ah
 
             # limit soc_calc_capacity_remain to capacity and zero
             # in case 100% is reached and the battery is not fully charged
@@ -988,7 +1001,7 @@ class Battery(ABC):
 
                     # If control voltage is the same as max battery voltage, reset control_voltage_last_limit_time
                     if allowed_voltage == self.max_battery_voltage:
-                        self.control_voltage_last_limit_time is None
+                        self.control_voltage_last_limit_time = None
 
                     self.control_voltage = round(allowed_voltage, 6)
 
@@ -1102,7 +1115,7 @@ class Battery(ABC):
                             "soc_reset_last_reached: "
                             + ("Never" if self.soc_reset_last_reached == 0 else f"{soc_reset_days_ago} d ago")
                             + ", next "
-                            + (" already planned" if soc_reset_in_days < 0 else "in {soc_reset_in_days} d")
+                            + (" already planned" if soc_reset_in_days < 0 else f"in {soc_reset_in_days} d")
                             + "\n"
                         )
                         if utils.SOC_RESET_AFTER_DAYS is not False

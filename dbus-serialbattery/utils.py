@@ -3,6 +3,7 @@
 import bisect
 import configparser
 import logging
+import math
 import sys
 from pathlib import Path
 from struct import unpack_from
@@ -251,6 +252,25 @@ check_config_issue(
 )
 SOC_CALC_PERSIST_INTERVAL: int = get_int_from_config("DEFAULT", "SOC_CALC_PERSIST_INTERVAL")
 HISTORY_PERSIST_INTERVAL: int = get_int_from_config("DEFAULT", "HISTORY_PERSIST_INTERVAL")
+# Optional SoC integrator guards (defaults keep forward dt unchanged; negative dt clamped to 0.0).
+_raw_max_dt = get_float_from_config("DEFAULT", "SOC_CALC_MAX_DT_S", 0.0)
+if not math.isfinite(_raw_max_dt) or _raw_max_dt < 0.0:
+    check_config_issue(True, f"SOC_CALC_MAX_DT_S ({_raw_max_dt}) must be finite and >= 0; using 0.0.")
+    SOC_CALC_MAX_DT_S: float = 0.0
+else:
+    SOC_CALC_MAX_DT_S: float = _raw_max_dt
+_raw_deadband = get_float_from_config("DEFAULT", "SOC_CALC_CURRENT_DEADBAND_A", 0.0)
+if not math.isfinite(_raw_deadband) or _raw_deadband < 0.0:
+    check_config_issue(True, f"SOC_CALC_CURRENT_DEADBAND_A ({_raw_deadband}) must be finite and >= 0; using 0.0.")
+    SOC_CALC_CURRENT_DEADBAND_A: float = 0.0
+else:
+    SOC_CALC_CURRENT_DEADBAND_A: float = _raw_deadband
+_raw_charge_eff = get_float_from_config("DEFAULT", "SOC_CALC_CHARGE_EFFICIENCY", 1.0)
+if not math.isfinite(_raw_charge_eff) or not (0.5 <= _raw_charge_eff <= 1.0):
+    check_config_issue(True, f"SOC_CALC_CHARGE_EFFICIENCY ({_raw_charge_eff}) must be finite and in [0.5, 1.0]; using 1.0.")
+    SOC_CALC_CHARGE_EFFICIENCY: float = 1.0
+else:
+    SOC_CALC_CHARGE_EFFICIENCY: float = _raw_charge_eff
 
 # --------- Current correction --------
 CURRENT_REPORTED_BY_BMS: list = get_list_from_config("DEFAULT", "CURRENT_REPORTED_BY_BMS", float)

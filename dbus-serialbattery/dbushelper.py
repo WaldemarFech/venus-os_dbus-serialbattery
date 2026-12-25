@@ -71,6 +71,7 @@ class DbusHelper:
         """
         Time (monotonic) when `soc_calc` was last written to the persistent settings.
         """
+        self.state_persisted_time: float | None = None
         self.history_calculated_last_time: int = 0
         """
         Last time the history values were calculated.
@@ -1213,9 +1214,11 @@ class DbusHelper:
             self.battery.history_calculate_values()
             self.history_calculated_last_time = int(time())
 
-        # save settings every 15 seconds to dbus
-        if self.battery.soc_top_cell_persist_pending or int(time()) % 15:
+        # save settings every 15 seconds to dbus (avoids firing 14 of 15 s)
+        last_state_save = getattr(self, "state_persisted_time", None)
+        if self.battery.soc_top_cell_persist_pending or last_state_save is None or monotonic() - last_state_save >= 15:
             self.save_current_battery_state()
+            self.state_persisted_time = monotonic()
 
         if self.battery.soc is not None:
             logger.debug("logged to dbus [%s]" % str(round(self.battery.soc, 2)))
