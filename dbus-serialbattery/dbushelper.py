@@ -33,6 +33,34 @@ def get_bus() -> dbus.bus.BusConnection:
     return SessionBus() if "DBUS_SESSION_BUS_ADDRESS" in os.environ else SystemBus()
 
 
+def build_config_json() -> str:
+    """Compact read-only JSON snapshot of active config.ini limits/curves for /Info/ConfigJson."""
+    max_chg = float(utils.MAX_BATTERY_CHARGE_CURRENT)
+    max_dis = float(utils.MAX_BATTERY_DISCHARGE_CURRENT)
+    chg_frac = [round(v / max_chg, 4) for v in utils.MAX_CHARGE_CURRENT_CV] if max_chg > 0 else []
+    dis_frac = [round(v / max_dis, 4) for v in utils.MAX_DISCHARGE_CURRENT_CV] if max_dis > 0 else []
+    payload = {
+        "schema": "sb.config.v1",
+        "poll_interval_s": round(float(utils.POLL_INTERVAL) / 1000.0, 3) if utils.POLL_INTERVAL else None,
+        "min_cell_voltage": round(float(utils.MIN_CELL_VOLTAGE), 4),
+        "max_cell_voltage": round(float(utils.MAX_CELL_VOLTAGE), 4),
+        "float_cell_voltage": round(float(utils.FLOAT_CELL_VOLTAGE), 4),
+        "max_battery_charge_current": round(max_chg, 2),
+        "max_battery_discharge_current": round(max_dis, 2),
+        "cvl_controller_mode": int(utils.CVL_CONTROLLER_MODE),
+        "soc_calculation": bool(utils.SOC_CALCULATION),
+        "soc_top_cell_calibration": bool(utils.SOC_TOP_CELL_CALIBRATION),
+        "soc_top_cell_voltage": round(float(utils.SOC_TOP_CELL_VOLTAGE), 4),
+        "cccm_cv_enable": bool(utils.CCCM_CV_ENABLE),
+        "dccm_cv_enable": bool(utils.DCCM_CV_ENABLE),
+        "cell_voltages_while_charging": [round(float(v), 4) for v in utils.CELL_VOLTAGES_WHILE_CHARGING],
+        "max_charge_current_cv_fraction": chg_frac,
+        "cell_voltages_while_discharging": [round(float(v), 4) for v in utils.CELL_VOLTAGES_WHILE_DISCHARGING],
+        "max_discharge_current_cv_fraction": dis_frac,
+    }
+    return json.dumps(payload, separators=(",", ":"))
+
+
 class DbusHelper:
     """
     This class is used to handle all the dbus communication.
@@ -562,6 +590,7 @@ class DbusHelper:
         self._dbusservice.add_path("/Info/ChargeModeDebugBulk", None, writeable=True)
         self._dbusservice.add_path("/Info/ChargeLimitation", None, writeable=True)
         self._dbusservice.add_path("/Info/DischargeLimitation", None, writeable=True)
+        self._dbusservice.add_path("/Info/ConfigJson", build_config_json(), writeable=False)
 
         self._dbusservice.add_path("/System/NrOfCellsPerBattery", self.battery.cell_count, writeable=True)
         self._dbusservice.add_path("/System/NrOfModulesOnline", 1, writeable=True)
