@@ -11,6 +11,7 @@ from xml.etree import ElementTree
 import requests
 import threading
 import json
+import math
 
 # add path to velib_python
 sys.path.insert(1, os.path.join(os.path.dirname(__file__), "ext", "velib_python"))
@@ -33,32 +34,52 @@ def get_bus() -> dbus.bus.BusConnection:
     return SessionBus() if "DBUS_SESSION_BUS_ADDRESS" in os.environ else SystemBus()
 
 
+def _finite_round(value: object, digits: int) -> float | None:
+    try:
+        num = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return round(num, digits) if math.isfinite(num) else None
+
+
 def build_config_json() -> str:
     """Compact read-only JSON snapshot of active config.ini limits/curves for /Info/ConfigJson."""
-    max_chg = float(utils.MAX_BATTERY_CHARGE_CURRENT)
-    max_dis = float(utils.MAX_BATTERY_DISCHARGE_CURRENT)
-    chg_frac = [round(v / max_chg, 4) for v in utils.MAX_CHARGE_CURRENT_CV] if max_chg > 0 else []
-    dis_frac = [round(v / max_dis, 4) for v in utils.MAX_DISCHARGE_CURRENT_CV] if max_dis > 0 else []
+    max_chg = _finite_round(utils.MAX_BATTERY_CHARGE_CURRENT, 2)
+    max_dis = _finite_round(utils.MAX_BATTERY_DISCHARGE_CURRENT, 2)
+    chg_frac = (
+        [_finite_round(float(v) / max_chg, 4) for v in utils.MAX_CHARGE_CURRENT_CV]
+        if max_chg is not None and max_chg > 0
+        else []
+    )
+    dis_frac = (
+        [_finite_round(float(v) / max_dis, 4) for v in utils.MAX_DISCHARGE_CURRENT_CV]
+        if max_dis is not None and max_dis > 0
+        else []
+    )
+    poll_s = None
+    if utils.POLL_INTERVAL is not None:
+        raw_poll = _finite_round(float(utils.POLL_INTERVAL) / 1000.0, 3)
+        poll_s = raw_poll if raw_poll is not None and raw_poll > 0 else None
     payload = {
         "schema": "sb.config.v1",
-        "poll_interval_s": round(float(utils.POLL_INTERVAL) / 1000.0, 3) if utils.POLL_INTERVAL else None,
-        "min_cell_voltage": round(float(utils.MIN_CELL_VOLTAGE), 4),
-        "max_cell_voltage": round(float(utils.MAX_CELL_VOLTAGE), 4),
-        "float_cell_voltage": round(float(utils.FLOAT_CELL_VOLTAGE), 4),
-        "max_battery_charge_current": round(max_chg, 2),
-        "max_battery_discharge_current": round(max_dis, 2),
-        "cvl_controller_mode": int(utils.CVL_CONTROLLER_MODE),
+        "poll_interval_s": poll_s,
+        "min_cell_voltage": _finite_round(utils.MIN_CELL_VOLTAGE, 4),
+        "max_cell_voltage": _finite_round(utils.MAX_CELL_VOLTAGE, 4),
+        "float_cell_voltage": _finite_round(utils.FLOAT_CELL_VOLTAGE, 4),
+        "max_battery_charge_current": max_chg,
+        "max_battery_discharge_current": max_dis,
+        "cvl_controller_mode": int(utils.CVL_CONTROLLER_MODE) if utils.CVL_CONTROLLER_MODE is not None else None,
         "soc_calculation": bool(utils.SOC_CALCULATION),
         "soc_top_cell_calibration": bool(utils.SOC_TOP_CELL_CALIBRATION),
-        "soc_top_cell_voltage": round(float(utils.SOC_TOP_CELL_VOLTAGE), 4),
+        "soc_top_cell_voltage": _finite_round(utils.SOC_TOP_CELL_VOLTAGE, 4),
         "cccm_cv_enable": bool(utils.CCCM_CV_ENABLE),
         "dccm_cv_enable": bool(utils.DCCM_CV_ENABLE),
-        "cell_voltages_while_charging": [round(float(v), 4) for v in utils.CELL_VOLTAGES_WHILE_CHARGING],
+        "cell_voltages_while_charging": [_finite_round(v, 4) for v in utils.CELL_VOLTAGES_WHILE_CHARGING],
         "max_charge_current_cv_fraction": chg_frac,
-        "cell_voltages_while_discharging": [round(float(v), 4) for v in utils.CELL_VOLTAGES_WHILE_DISCHARGING],
+        "cell_voltages_while_discharging": [_finite_round(v, 4) for v in utils.CELL_VOLTAGES_WHILE_DISCHARGING],
         "max_discharge_current_cv_fraction": dis_frac,
     }
-    return json.dumps(payload, separators=(",", ":"))
+    return json.dumps(payload, separators=(",", ":"), allow_nan=False)
 
 
 class DbusHelper:
@@ -590,7 +611,12 @@ class DbusHelper:
         self._dbusservice.add_path("/Info/ChargeModeDebugBulk", None, writeable=True)
         self._dbusservice.add_path("/Info/ChargeLimitation", None, writeable=True)
         self._dbusservice.add_path("/Info/DischargeLimitation", None, writeable=True)
-        self._dbusservice.add_path("/Info/ConfigJson", build_config_json(), writeable=False)
+        try:
+            config_json = build_config_json()
+        except Exception as err:
+            logger.warning("Failed to build /Info/ConfigJson: %s", err)
+            config_json = ""
+        self._dbusservice.add_path("/Info/ConfigJson", config_json, writeable=False)
 
         self._dbusservice.add_path("/System/NrOfCellsPerBattery", self.battery.cell_count, writeable=True)
         self._dbusservice.add_path("/System/NrOfModulesOnline", 1, writeable=True)
@@ -1264,7 +1290,11 @@ class DbusHelper:
             all_items = {key: self.dbus_to_python(value["Value"]) for key, value in all_items.items()}
 
             # Filter out unwanted keys
-            filtered_data = {key: value for key, value in all_items.items() if key not in ["/JsonData", "/Settings/ResetSoc", "/Settings/HasSettings"]}
+            filtered_data = {
+                key: value
+                for key, value in all_items.items()
+                if key not in ["/JsonData", "/Info/ConfigJson", "/Settings/ResetSoc", "/Settings/HasSettings"]
+            }
 
             # Set empty lists to empty string
             filtered_data = {key: "" if value == [] else value for key, value in filtered_data.items()}
